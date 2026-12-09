@@ -78,8 +78,23 @@ BEGIN {
     Koha::Schema->register_class( KohaPluginComBywatersolutionsUmsgentlenudgeConfigPatronCategory =>
             'Koha::Schema::Result::KohaPluginComBywatersolutionsUmsgentlenudgeConfigPatronCategory' );
 
-    # force a refresh of the database handle so that it includes the new classes
-    Koha::Database->schema( { new => 1 } );
+    # Register them in the schema in use too, instead of replacing it with
+    # Koha::Database->schema({ new => 1 }): the plugin can be compiled again
+    # while it is in use (e.g. when Koha installs or upgrades plugins), and the
+    # transaction in progress, if any, would be lost, its locks blocking the
+    # new connection
+    my $schema = Koha::Database->schema;
+    for my $moniker (
+        qw(
+            KohaPluginComBywatersolutionsUmsgentlenudgeConfig
+            KohaPluginComBywatersolutionsUmsgentlenudgeConfigDebitType
+            KohaPluginComBywatersolutionsUmsgentlenudgeConfigPatronCategory
+        )
+        )
+    {
+        $schema->register_source( $moniker => Koha::Schema->source($moniker) )
+            unless grep { $_ eq $moniker } $schema->sources;
+    }
 }
 
 our $json = JSON->new;
