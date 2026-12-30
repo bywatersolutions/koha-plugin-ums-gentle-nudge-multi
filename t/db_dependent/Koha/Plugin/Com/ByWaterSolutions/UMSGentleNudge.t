@@ -20,7 +20,7 @@
 use Modern::Perl;
 
 use Test::NoWarnings;
-use Test::More tests => 14;
+use Test::More tests => 17;
 use Test::Exception;
 use Test::MockModule;
 use Test::MockObject;
@@ -868,6 +868,173 @@ subtest 'run_update_report_and_clear_paid() tests' => sub {
 
         $schema->storage->txn_rollback;
     };
+};
+
+subtest '_submissions_query() tests' => sub {
+
+    plan tests => 6;
+
+    $schema->storage->txn_begin;
+
+    my $plugin  = $class->new;
+    my $library = $builder->build_object( { class => 'Koha::Libraries' } );
+
+    # A patron at the library who owes 20.00, charged 70 days ago
+    my $build_patron = sub {
+        my (%values) = @_;
+        my $patron = $builder->build_object(
+            {
+                class => 'Koha::Patrons',
+                value => { branchcode => $library->branchcode, sort1 => undef, sort2 => undef, %values }
+            }
+        );
+        $builder->build_object(
+            {
+                class => 'Koha::Account::Lines',
+                value => {
+                    borrowernumber    => $patron->borrowernumber,
+                    branchcode        => $library->branchcode,
+                    itemnumber        => undef,
+                    debit_type_code   => 'OVERDUE',
+                    credit_type_code  => undef,
+                    amount            => 20,
+                    amountoutstanding => 20,
+                    date              => dt_from_string()->subtract( days => 70 )->ymd,
+                }
+            }
+        );
+        return $patron;
+    };
+
+    my $eligible = $build_patron->();
+    my $flagged  = $build_patron->( sort1 => '1' );
+    my $exempt   = $build_patron->( sort2 => '1' );
+
+    my %params = (
+        collections_flag     => 'sort1',
+        collection_flag_type => 'sort',
+        exemptions_flag      => 'sort2',
+        exemptions_flag_type => 'sort',
+        processing_fee       => 10,
+        fees_newer           => 90,
+        fees_older           => 60,
+        fees_threshold       => 10,
+        remove_minors        => 0,
+        debit_type_codes     => [],
+        categorycodes        => [],
+        config_branch_helper => 'AND borrowers.branchcode = ?',
+        config_branch_binds  => [ $library->branchcode ],
+    );
+
+    my $run = sub {
+        my (%overrides) = @_;
+        my ( $sql, $binds ) = $plugin->_submissions_query( { %params, %overrides } );
+        return C4::Context->dbh->selectall_arrayref( $sql, { Slice => {} }, @$binds );
+    };
+    my $ids = sub {
+        return [ sort { $a <=> $b } map { $_->{borrowernumber} } @{ $_[0] } ];
+    };
+
+    my $rows = $run->();
+    is_deeply( $ids->($rows), [ $eligible->borrowernumber ], 'Flagged and exempt patrons are left out' );
+    is( $rows->[0]->{Total_Plus_Fee}, '30.00', 'Processing fee is included in the total' );
+
+    is_deeply(
+        $ids->( $run->( exemptions_flag => undef, exemptions_flag_type => 'attribute' ) ),
+        [ sort { $a <=> $b } $eligible->borrowernumber, $exempt->borrowernumber ],
+        'Without an exemption flag nobody is exempt'
+    );
+    is_deeply( $ids->( $run->( fees_threshold => 20.01 ) ), [], 'Balances below the threshold are left out' );
+
+    $eligible->discard_changes;
+    is( $eligible->sort1, undef, 'Patron is not flagged by the query' );
+    is(
+        Koha::Account::Lines->search( { borrowernumber => $eligible->borrowernumber } )->count, 1,
+        'Patron is not charged by the query'
+    );
+
+    $schema->storage->txn_rollback;
+};
+
+subtest '_update_query() tests' => sub {
+
+    plan tests => 3;
+
+    $schema->storage->txn_begin;
+
+    my $plugin  = $class->new;
+    my $library = $builder->build_object( { class => 'Koha::Libraries' } );
+    my $type    = $builder->build_object(
+        { class => 'Koha::Patron::Attribute::Types', value => { repeatable => 0, unique_id => 0 } } );
+
+    my $build_patron = sub {
+        my ( $sort1, $balance ) = @_;
+        my $patron = $builder->build_object(
+            { class => 'Koha::Patrons', value => { branchcode => $library->branchcode, sort1 => $sort1 } } );
+        $builder->build_object(
+            {
+                class => 'Koha::Account::Lines',
+                value => {
+                    borrowernumber    => $patron->borrowernumber,
+                    branchcode        => $library->branchcode,
+                    itemnumber        => undef,
+                    debit_type_code   => 'OVERDUE',
+                    credit_type_code  => undef,
+                    amount            => 2000,
+                    amountoutstanding => $balance,
+                }
+            }
+        );
+        return $patron;
+    };
+
+    my $by_sort      = $build_patron->( '1',   1500 );
+    my $by_attribute = $build_patron->( undef, 5 );
+    Koha::Patron::Attribute->new(
+        { borrowernumber => $by_attribute->borrowernumber, code => $type->code, attribute => 1 } )->store;
+
+    my $run = sub {
+        my (%flag) = @_;
+        my ( $sql, $binds ) = $plugin->_update_query(
+            {
+                config_branch_helper => 'AND borrowers.branchcode = ?',
+                config_branch_binds  => [ $library->branchcode ],
+                %flag,
+            }
+        );
+        return C4::Context->dbh->selectall_arrayref( $sql, { Slice => {} }, @$binds );
+    };
+
+    my $rows = $run->( collections_flag => 'sort1', collection_flag_type => 'sort' );
+    is_deeply( [ map { $_->{borrowernumber} } @$rows ], [ $by_sort->borrowernumber ], 'Flagged in a sort field' );
+    is( $rows->[0]->{Due}, '1,500.00', 'Balance is formatted for the report' );
+
+    $rows = $run->( collections_flag => $type->code, collection_flag_type => 'attribute' );
+    is_deeply(
+        [ map { $_->{borrowernumber} } @$rows ], [ $by_attribute->borrowernumber ],
+        'Flagged in a patron attribute'
+    );
+
+    $schema->storage->txn_rollback;
+};
+
+subtest '_should_clear_patron() tests' => sub {
+
+    plan tests => 7;
+
+    my $plugin = $class->new;
+    my $on     = { clear_below => 1, clear_threshold => 5 };
+
+    is( $plugin->_should_clear_patron( $on, '4.99' ),         1, 'Below the threshold: cleared' );
+    is( $plugin->_should_clear_patron( $on, '5.00' ),         1, 'At the threshold: cleared' );
+    is( $plugin->_should_clear_patron( $on, '5.01' ),         0, 'Above the threshold: kept' );
+    is( $plugin->_should_clear_patron( $on, '1,000,000.00' ), 0, 'Thousands separators are ignored' );
+    is( $plugin->_should_clear_patron( $on, undef ),          1, 'No balance counts as nothing owed' );
+    is( $plugin->_should_clear_patron( { clear_below => 1 }, '0.00' ), 1, 'No threshold: cleared once paid in full' );
+    is(
+        $plugin->_should_clear_patron( { clear_below => 0, clear_threshold => 5 }, '0.00' ), 0,
+        'clear_below off: never cleared'
+    );
 };
 
 subtest '_sort_column() tests' => sub {

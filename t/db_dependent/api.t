@@ -19,7 +19,7 @@
 
 use Modern::Perl;
 
-use Test::More tests => 5;
+use Test::More tests => 6;
 use Test::Mojo;
 use t::lib::TestBuilder;
 use t::lib::Mocks;
@@ -113,6 +113,49 @@ subtest 'add() tests' => sub {
     $t->post_ok( "//" . $librarian->userid . ":$password\@$base/configs" => json => $body )
       ->status_is(200)
       ->json_has('/config_id');
+
+    $schema->storage->txn_rollback;
+};
+
+subtest 'No exemption flag tests' => sub {
+
+    plan tests => 8;
+
+    $schema->storage->txn_begin;
+
+    my $librarian = $builder->build_object( { class => 'Koha::Patrons', value => { flags => 2**19 } } );
+    $librarian->set_password( { password => $password, skip_validation => 1 } );
+    my $url = "//" . $librarian->userid . ":$password\@$base";
+
+    # Only one global configuration may exist
+    UMS::GentleNudge::Configs->search( { config_type => 'global' } )->delete;
+
+    # The form sends an empty string for "No exemption"
+    my $body = {
+        config_type       => 'global',
+        config_name       => 'Test Config',
+        enabled           => 1,
+        threshold         => "25",
+        day_of_week       => "1",
+        fees_newer        => "90",
+        fees_older        => "0",
+        collections_flag  => 'sort1',
+        exemptions_flag   => '',
+        unique_email      => 'ums@example.com',
+        config_debit_type => 'MANUAL',
+        require_lost      => "0",
+    };
+
+    $t->post_ok( "$url/configs" => json => $body )->status_is(200)->json_is( '/exemptions_flag' => undef );
+
+    my $config = UMS::GentleNudge::Configs->search( { config_type => 'global' } )->next;
+    is( $config->exemptions_flag, undef, 'Added without an exemption flag' );
+
+    $config->exemptions_flag('sort2')->store;
+    $t->put_ok( "$url/config/" . $config->config_id => json => $body )->status_is(200);
+    $config->discard_changes;
+    is( $config->exemptions_flag, undef,   'Exemption flag removed from an existing configuration' );
+    is( $config->threshold + 0,   25,      'Other settings are saved' );
 
     $schema->storage->txn_rollback;
 };

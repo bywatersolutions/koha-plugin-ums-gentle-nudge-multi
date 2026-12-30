@@ -404,6 +404,233 @@ sub _sort_column {
     return $allowed{ $flag // '' } // die "Invalid sort field flag '" . ( $flag // '' ) . "'\n";
 }
 
+=head3 _submissions_query
+
+    my ( $sql, $binds ) = $self->_submissions_query($params);
+
+Returns the SQL, and an arrayref of its placeholder values in order, that
+selects the patrons to send to collections. C<$params> comes from
+C<build_params>. Only builds the query: nothing is run or changed.
+
+=cut
+
+sub _submissions_query {
+    my ( $self, $params ) = @_;
+
+    my $processing_fee = sprintf( '%.2f', $params->{processing_fee} || 0 );
+    my @binds;    # Placeholder values, in the order they appear in the query
+
+    my $ums_submission_query = q{
+        SELECT
+    };
+    $ums_submission_query .= qq{
+        MAX(borrower_attributes.attribute) AS "collections_flag",
+     } if $params->{collection_flag_type} eq 'attribute';
+
+    $ums_submission_query .= q{
+        MAX(borrowers.cardnumber)         AS "cardnumber",
+        MAX(borrowers.borrowernumber)     AS "borrowernumber",
+        MAX(borrowers.surname)            AS "surname",
+        MAX(borrowers.firstname)          AS "firstname",
+        MAX(borrowers.address)            AS "address",
+        MAX(borrowers.address2)           AS "address2",
+        MAX(borrowers.city)               AS "city",
+        MAX(borrowers.zipcode)            AS "zipcode",
+        MAX(borrowers.state)              AS "state",
+        MAX(borrowers.phone)              AS "phone",
+        MAX(borrowers.mobile)             AS "mobile",
+        MAX(borrowers.phonepro)           AS "Alt Ph 1",
+        MAX(borrowers.b_phone)            AS "Alt Ph 2",
+        MAX(borrowers.branchcode)         AS "branchcode",
+        MAX(categories.category_type)     AS "Adult or Child",
+        MAX(borrowers.dateofbirth)        AS "dateofbirth",
+        MAX(accountlines.date)            AS "Most recent charge",
+        FORMAT(Sum(amountoutstanding), 2) AS "Amt_In_Range",
+        MAX(sub.due)                      AS "Total_Due",
+        MAX(sub.dueplus)                  AS "Total_Plus_Fee",
+        MAX(borrowers.email)              AS "email"
+        FROM accountlines
+     };
+
+    $ums_submission_query .= qq{
+        LEFT JOIN borrower_attributes ON accountlines.borrowernumber = borrower_attributes.borrowernumber
+        AND borrower_attributes.code = ?
+         } if $params->{collection_flag_type} eq 'attribute';
+    push @binds, $params->{collections_flag} if $params->{collection_flag_type} eq 'attribute';
+
+    $ums_submission_query .= qq{
+        LEFT JOIN borrower_attributes ba_ef ON accountlines.borrowernumber = ba_ef.borrowernumber
+        AND ba_ef.code = ?
+         } if $params->{exemptions_flag_type} eq 'attribute';
+    push @binds, $params->{exemptions_flag} if $params->{exemptions_flag_type} eq 'attribute';
+
+    $ums_submission_query .= qq{
+        LEFT JOIN borrowers ON ( accountlines.borrowernumber = borrowers.borrowernumber )
+        LEFT JOIN (
+            SELECT borrowernumber, COUNT(*) AS lost_fees_count
+        FROM accountlines
+        WHERE debit_type_code = 'LOST'
+            AND amountoutstanding > 0
+        GROUP BY borrowernumber
+        ) AS lost_fees_count ON ( lost_fees_count.borrowernumber = borrowers.borrowernumber)
+        LEFT JOIN categories ON ( categories.categorycode = borrowers.categorycode )
+        LEFT JOIN ( SELECT
+            REPLACE( FORMAT( SUM( accountlines.amountoutstanding ), 2), ',', '' ) AS Due,
+            REPLACE( FORMAT( SUM( accountlines.amountoutstanding ) + ?, 2), ',', '' ) AS DuePlus,
+            borrowernumber
+        FROM accountlines
+        GROUP BY borrowernumber) AS sub ON ( borrowers.borrowernumber = sub.borrowernumber)
+        WHERE DATE(accountlines.date) >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
+            AND DATE(accountlines.date) <= DATE_SUB(CURDATE(), INTERVAL ? DAY)
+        };
+    push @binds, $processing_fee, $params->{fees_newer} // 0, $params->{fees_older} // 0;
+
+    if ( @{ $params->{debit_type_codes} } ) {
+        my @codes = @{ $params->{debit_type_codes} };
+        $ums_submission_query .= qq{
+            AND accountlines.debit_type_code IN ( ${\ join( ',', ('?') x @codes ) } )
+        };
+        push @binds, @codes;
+    }
+
+    if ( $params->{collection_flag_type} eq 'sort' ) {
+        my $column = _sort_column( $params->{collections_flag} );
+        $ums_submission_query .= qq{
+            AND ( borrowers.$column = 'no' OR borrowers.$column IS NULL OR borrowers.$column = "" OR borrowers.$column = "0")
+        };
+    }
+
+    $ums_submission_query .= qq{
+            AND ( borrower_attributes.attribute = 'no' OR borrower_attributes.attribute IS NULL OR borrower_attributes.attribute = "" OR borrower_attributes.attribute = "0" )
+        } if $params->{collection_flag_type} eq 'attribute';
+
+    # Leave out exempt patrons
+    $ums_submission_query .= q{
+            AND ( ba_ef.attribute = '0' OR ba_ef.attribute IS NULL )
+        } if $params->{exemptions_flag_type} eq 'attribute';
+
+    if ( $params->{exemptions_flag} && $params->{exemptions_flag_type} eq 'sort' ) {
+        my $column = _sort_column( $params->{exemptions_flag} );
+        $ums_submission_query .= qq{
+            AND ( borrowers.$column = 'no' OR borrowers.$column IS NULL OR borrowers.$column = "" OR borrowers.$column = "0")
+        };
+    }
+
+    $ums_submission_query .= q{
+            AND lost_fees_count.lost_fees_count > 0
+        } if $params->{require_lost_fee};
+
+    if ( @{ $params->{categorycodes} } ) {
+        my @codes = @{ $params->{categorycodes} };
+        $ums_submission_query .= qq{
+                AND borrowers.categorycode IN ( ${\ join( ',', ('?') x @codes ) } )
+            };
+        push @binds, @codes;
+    }
+
+    if ( $params->{remove_minors} == 1 ) {
+        $ums_submission_query .= qq{ AND TIMESTAMPDIFF( YEAR, borrowers.dateofbirth, CURDATE() ) >= 18 };
+    }
+
+    if ( $params->{ignore_before} ) {
+        $ums_submission_query .= q{ AND accountlines.date > ? };
+        push @binds, $params->{ignore_before};
+    }
+
+    $ums_submission_query .= qq{
+            $params->{config_branch_helper} 
+            GROUP BY borrowers.borrowernumber
+                HAVING Sum(amountoutstanding) >= ?
+                ORDER BY borrowers.surname ASC
+        };
+    push @binds, @{ $params->{config_branch_binds} }, $params->{fees_threshold} // 0;
+
+    return ( $ums_submission_query, \@binds );
+}
+
+=head3 _update_query
+
+    my ( $sql, $binds ) = $self->_update_query($params);
+
+Returns the SQL, and an arrayref of its placeholder values in order, that
+selects the patrons currently flagged as in collections and what they owe.
+C<$params> comes from C<build_params>. Only builds the query: nothing is run
+or changed.
+
+=cut
+
+sub _update_query {
+    my ( $self, $params ) = @_;
+
+    my $ums_update_query = q{
+         SELECT borrowers.cardnumber,
+                borrowers.borrowernumber,
+                MAX(borrowers.surname)                         AS "surname",
+                MAX(borrowers.firstname)                       AS "firstname",
+                FORMAT(Sum(accountlines.amountoutstanding), 2) AS "Due"
+                    FROM   accountlines
+                    LEFT JOIN borrowers USING(borrowernumber)
+                    LEFT JOIN categories USING(categorycode)
+     };
+    my @binds;    # Placeholder values, in the order they appear in the query
+
+    if ( $params->{collection_flag_type} eq 'attribute' ) {
+        $ums_update_query .= q{
+        LEFT JOIN borrower_attributes ON accountlines.borrowernumber = borrower_attributes.borrowernumber
+        AND borrower_attributes.code = ?
+         };
+        push @binds, $params->{collections_flag};
+    }
+
+    $ums_update_query .= q{
+         WHERE  1=1
+     };
+
+    $ums_update_query .= q{
+         AND ( borrower_attributes.attribute = '1' OR borrower_attributes.attribute = 'yes' )
+     } if $params->{collection_flag_type} eq 'attribute';
+
+    if ( $params->{collection_flag_type} eq 'sort' ) {
+        my $column = _sort_column( $params->{collections_flag} );
+        $ums_update_query .= qq{
+         AND ( borrowers.$column = 'yes' OR  borrowers.$column = '1' )
+     };
+    }
+
+    $ums_update_query .= qq{
+            $params->{config_branch_helper} 
+        };
+    push @binds, @{ $params->{config_branch_binds} };
+    $ums_update_query .= q{
+         GROUP BY borrowers.borrowernumber, borrowers.cardnumber
+             ORDER BY borrowers.surname ASC
+     };
+
+    return ( $ums_update_query, \@binds );
+}
+
+=head3 _should_clear_patron
+
+    if ( $self->_should_clear_patron( $params, $due ) ) { ... }
+
+Whether a patron in collections who owes C<$due> (as formatted by the update
+query, so possibly with thousands separators) should be cleared. Patrons are
+only cleared automatically with clear_below, once they have paid down to
+clear_threshold.
+
+=cut
+
+sub _should_clear_patron {
+    my ( $self, $params, $due ) = @_;
+
+    return 0 unless $params->{clear_below};
+
+    $due ||= 0;
+    $due =~ s/,//g;
+
+    return $due <= ( $params->{clear_threshold} || 0 ) ? 1 : 0;
+}
+
 =head3 run_submissions_report
 
 Finds patrons who meet the configuration's collections criteria and are not
@@ -416,7 +643,6 @@ recipients.
 sub run_submissions_report {
 
     my ( $self, $params ) = @_;
-    my $remove_minors = $params->{remove_minors};
     my $type = 'new';
     my $dbh           = C4::Context->dbh;
     $dbh->{RaiseError} = 1;    # die if a query has problems
@@ -426,134 +652,9 @@ sub run_submissions_report {
     my $processing_fee = sprintf( '%.2f', $params->{processing_fee} || 0 );
     try {
         my $sth;
-        my @binds;    # Placeholder values, in the order they appear in the query
+        my ( $ums_submission_query, $binds ) = $self->_submissions_query($params);
 
-        my $ums_submission_query = q{
-            SELECT
-        };
-        $ums_submission_query .= qq{
-            MAX(borrower_attributes.attribute) AS "collections_flag",
-         } if $params->{collection_flag_type} eq 'attribute';
-
-        $ums_submission_query .= q{
-            MAX(borrowers.cardnumber)         AS "cardnumber",
-            MAX(borrowers.borrowernumber)     AS "borrowernumber",
-            MAX(borrowers.surname)            AS "surname",
-            MAX(borrowers.firstname)          AS "firstname",
-            MAX(borrowers.address)            AS "address",
-            MAX(borrowers.address2)           AS "address2",
-            MAX(borrowers.city)               AS "city",
-            MAX(borrowers.zipcode)            AS "zipcode",
-            MAX(borrowers.state)              AS "state",
-            MAX(borrowers.phone)              AS "phone",
-            MAX(borrowers.mobile)             AS "mobile",
-            MAX(borrowers.phonepro)           AS "Alt Ph 1",
-            MAX(borrowers.b_phone)            AS "Alt Ph 2",
-            MAX(borrowers.branchcode)         AS "branchcode",
-            MAX(categories.category_type)     AS "Adult or Child",
-            MAX(borrowers.dateofbirth)        AS "dateofbirth",
-            MAX(accountlines.date)            AS "Most recent charge",
-            FORMAT(Sum(amountoutstanding), 2) AS "Amt_In_Range",
-            MAX(sub.due)                      AS "Total_Due",
-            MAX(sub.dueplus)                  AS "Total_Plus_Fee",
-            MAX(borrowers.email)              AS "email"
-            FROM accountlines
-         };
-
-        $ums_submission_query .= qq{
-            LEFT JOIN borrower_attributes ON accountlines.borrowernumber = borrower_attributes.borrowernumber
-            AND borrower_attributes.code = ?
-             } if $params->{collection_flag_type} eq 'attribute';
-        push @binds, $params->{collections_flag} if $params->{collection_flag_type} eq 'attribute';
-
-        $ums_submission_query .= qq{
-            LEFT JOIN borrower_attributes ba_ef ON accountlines.borrowernumber = ba_ef.borrowernumber
-            AND ba_ef.code = ?
-             } if $params->{exemptions_flag_type} eq 'attribute';
-        push @binds, $params->{exemptions_flag} if $params->{exemptions_flag_type} eq 'attribute';
-
-        $ums_submission_query .= qq{
-            LEFT JOIN borrowers ON ( accountlines.borrowernumber = borrowers.borrowernumber )
-            LEFT JOIN (
-                SELECT borrowernumber, COUNT(*) AS lost_fees_count
-            FROM accountlines
-            WHERE debit_type_code = 'LOST'
-                AND amountoutstanding > 0
-            GROUP BY borrowernumber
-            ) AS lost_fees_count ON ( lost_fees_count.borrowernumber = borrowers.borrowernumber)
-            LEFT JOIN categories ON ( categories.categorycode = borrowers.categorycode )
-            LEFT JOIN ( SELECT
-                REPLACE( FORMAT( SUM( accountlines.amountoutstanding ), 2), ',', '' ) AS Due,
-                REPLACE( FORMAT( SUM( accountlines.amountoutstanding ) + ?, 2), ',', '' ) AS DuePlus,
-                borrowernumber
-            FROM accountlines
-            GROUP BY borrowernumber) AS sub ON ( borrowers.borrowernumber = sub.borrowernumber)
-            WHERE DATE(accountlines.date) >= DATE_SUB(CURDATE(), INTERVAL ? DAY)
-                AND DATE(accountlines.date) <= DATE_SUB(CURDATE(), INTERVAL ? DAY)
-            };
-        push @binds, $processing_fee, $params->{fees_newer} // 0, $params->{fees_older} // 0;
-
-        if ( @{ $params->{debit_type_codes} } ) {
-            my @codes = @{ $params->{debit_type_codes} };
-            $ums_submission_query .= qq{
-                AND accountlines.debit_type_code IN ( ${\ join( ',', ('?') x @codes ) } )
-            };
-            push @binds, @codes;
-        }
-
-        if ( $params->{collection_flag_type} eq 'sort' ) {
-            my $column = _sort_column( $params->{collections_flag} );
-            $ums_submission_query .= qq{
-                AND ( borrowers.$column = 'no' OR borrowers.$column IS NULL OR borrowers.$column = "" OR borrowers.$column = "0")
-            };
-        }
-
-        $ums_submission_query .= qq{
-                AND ( borrower_attributes.attribute = 'no' OR borrower_attributes.attribute IS NULL OR borrower_attributes.attribute = "" OR borrower_attributes.attribute = "0" )
-            } if $params->{collection_flag_type} eq 'attribute';
-
-        # Leave out exempt patrons
-        $ums_submission_query .= q{
-                AND ( ba_ef.attribute = '0' OR ba_ef.attribute IS NULL )
-            } if $params->{exemptions_flag_type} eq 'attribute';
-
-        if ( $params->{exemptions_flag} && $params->{exemptions_flag_type} eq 'sort' ) {
-            my $column = _sort_column( $params->{exemptions_flag} );
-            $ums_submission_query .= qq{
-                AND ( borrowers.$column = 'no' OR borrowers.$column IS NULL OR borrowers.$column = "" OR borrowers.$column = "0")
-            };
-        }
-
-        $ums_submission_query .= q{
-                AND lost_fees_count.lost_fees_count > 0
-            } if $params->{require_lost_fee};
-
-        if ( @{ $params->{categorycodes} } ) {
-            my @codes = @{ $params->{categorycodes} };
-            $ums_submission_query .= qq{
-                    AND borrowers.categorycode IN ( ${\ join( ',', ('?') x @codes ) } )
-                };
-            push @binds, @codes;
-        }
-
-        if ( $remove_minors == 1 ) {
-            $ums_submission_query .= qq{ AND TIMESTAMPDIFF( YEAR, borrowers.dateofbirth, CURDATE() ) >= 18 };
-        }
-
-        if ( $params->{ignore_before} ) {
-            $ums_submission_query .= q{ AND accountlines.date > ? };
-            push @binds, $params->{ignore_before};
-        }
-
-        $ums_submission_query .= qq{
-                $params->{config_branch_helper} 
-                GROUP BY borrowers.borrowernumber
-                    HAVING Sum(amountoutstanding) >= ?
-                    ORDER BY borrowers.surname ASC
-            };
-        push @binds, @{ $params->{config_branch_binds} }, $params->{fees_threshold} // 0;
-
-        log_debug( "UMS SUBMISSION QUERY:\n$ums_submission_query\nBIND VALUES: " . join( ', ', map { $_ // 'NULL' } @binds ) );
+        log_debug( "UMS SUBMISSION QUERY:\n$ums_submission_query\nBIND VALUES: " . join( ', ', map { $_ // 'NULL' } @$binds ) );
 
         my $columns = [
             "borrowernumber",     "surname",
@@ -589,7 +690,7 @@ sub run_submissions_report {
             sub {
 ### Update new submissions patrons, add fee, mark as being in collections
                 $sth = $dbh->prepare($ums_submission_query);
-                $sth->execute(@binds);
+                $sth->execute(@$binds);
 
                 my $csv = UMS::GentleNudge::CSV->new;
                 open( my $fh, '>:encoding(UTF-8)', $file_path ) or die "Cannot write to $file_path: $!";
@@ -805,54 +906,12 @@ sub run_update_report_and_clear_paid {
     try {
         my $sth;
 
-        my $ums_update_query = q{
-             SELECT borrowers.cardnumber,
-                    borrowers.borrowernumber,
-                    MAX(borrowers.surname)                         AS "surname",
-                    MAX(borrowers.firstname)                       AS "firstname",
-                    FORMAT(Sum(accountlines.amountoutstanding), 2) AS "Due"
-                        FROM   accountlines
-                        LEFT JOIN borrowers USING(borrowernumber)
-                        LEFT JOIN categories USING(categorycode)
-         };
-        my @binds;    # Placeholder values, in the order they appear in the query
+        my ( $ums_update_query, $binds ) = $self->_update_query($params);
 
-        if ( $params->{collection_flag_type} eq 'attribute' ) {
-            $ums_update_query .= q{
-            LEFT JOIN borrower_attributes ON accountlines.borrowernumber = borrower_attributes.borrowernumber
-            AND borrower_attributes.code = ?
-             };
-            push @binds, $params->{collections_flag};
-        }
-
-        $ums_update_query .= q{
-             WHERE  1=1
-         };
-
-        $ums_update_query .= q{
-             AND ( borrower_attributes.attribute = '1' OR borrower_attributes.attribute = 'yes' )
-         } if $params->{collection_flag_type} eq 'attribute';
-
-        if ( $params->{collection_flag_type} eq 'sort' ) {
-            my $column = _sort_column( $params->{collections_flag} );
-            $ums_update_query .= qq{
-             AND ( borrowers.$column = 'yes' OR  borrowers.$column = '1' )
-         };
-        }
-
-        $ums_update_query .= qq{
-                $params->{config_branch_helper} 
-            };
-        push @binds, @{ $params->{config_branch_binds} };
-        $ums_update_query .= q{
-             GROUP BY borrowers.borrowernumber, borrowers.cardnumber
-                 ORDER BY borrowers.surname ASC
-         };
-
-        log_debug( "UMS UPDATE QUERY:\n$ums_update_query\nBIND VALUES: " . join( ', ', map { $_ // 'NULL' } @binds ) );
+        log_debug( "UMS UPDATE QUERY:\n$ums_update_query\nBIND VALUES: " . join( ', ', map { $_ // 'NULL' } @$binds ) );
 
         $sth = $dbh->prepare($ums_update_query);
-        $sth->execute(@binds);
+        $sth->execute(@$binds);
 
         my $columns = [ "borrowernumber", "surname", "firstname", "cardnumber", "Due" ];
 
@@ -883,12 +942,7 @@ sub run_update_report_and_clear_paid {
                 file_path => $file_path,
             };
 
-            my $due = $r->{Due} || 0;
-            $due =~ s/,//g;
-
-            # Patrons are only cleared automatically with clear_below, once
-            # they have paid down to clear_threshold
-            if ( $params->{clear_below} && $due <= ( $params->{clear_threshold} || 0 ) ) {
+            if ( $self->_should_clear_patron( $params, $r->{Due} ) ) {
                 $self->clear_patron_from_collections( $params, $r->{borrowernumber} );
                 if ( $params->{remove_restriction} ) {
                     Koha::Patron::Restrictions->search(

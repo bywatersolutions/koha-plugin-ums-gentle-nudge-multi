@@ -9,6 +9,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - [#61] Exemption flag tooltip is incorrect
 - [#62] Cannot skip providing an exemption
+- The configuration page did not work on Koha 26.11: no configurations were listed, and the patron category and debit type dropdowns and saving were broken, because Koha now refuses the outdated bDestroy table option (Koha bug 38185)
+
+### Removed
+- Unused `POST /config/{config_id}/enable` API route, which always failed with a 500 because it had no controller method
 
 ## [1.1.4] - 2026-12-09
 

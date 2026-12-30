@@ -122,7 +122,7 @@
             //Initialize DataTables
                 function loadAll() {
                 $('#config_table').kohaTable({
-                    "bDestroy": true,
+                    "destroy": true,
                     "ajax": {
                         url: '/api/v1/contrib/ums/configs',
                         method: 'GET'
@@ -188,7 +188,7 @@
 
                 function loadGroups () {
                 $('#group_table').kohaTable({
-                    "bDestroy": true,
+                    "destroy": true,
                     "ajax": {
                         url: '/api/v1/contrib/ums/configs/?config_type=group',
                         method: 'GET'
@@ -252,7 +252,7 @@
                 }
                 function loadBranches() {
                 $('#library_table').kohaTable({
-                    "bDestroy": true,
+                    "destroy": true,
                     "ajax": {
                         url: '/api/v1/contrib/ums/configs/?config_type=library',
                         method: 'GET'
