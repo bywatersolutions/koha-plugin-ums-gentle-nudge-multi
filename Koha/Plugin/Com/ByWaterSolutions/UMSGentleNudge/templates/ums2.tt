@@ -780,7 +780,7 @@ If using another category, the authorized values should be 0 and 1, but the desc
             //Initialize DataTables
                 function loadAll() {
                 $('#config_table').kohaTable({
-                    "bDestroy": true,
+                    "destroy": true,
                     "ajax": {
                         url: '/api/v1/contrib/ums/configs',
                         method: 'GET'
@@ -845,7 +845,7 @@ If using another category, the authorized values should be 0 and 1, but the desc
 
                 function loadGroups () {
                 $('#group_table').kohaTable({
-                    "bDestroy": true,
+                    "destroy": true,
                     "ajax": {
                         url: '/api/v1/contrib/ums/configs/?config_type=group',
                         method: 'GET'
@@ -908,7 +908,7 @@ If using another category, the authorized values should be 0 and 1, but the desc
                 }
                 function loadBranches() {
                 $('#library_table').kohaTable({
-                    "bDestroy": true,
+                    "destroy": true,
                     "ajax": {
                         url: '/api/v1/contrib/ums/configs/?config_type=library',
                         method: 'GET'
