@@ -631,5 +631,40 @@
         }
       }
     }
+  },
+  "/config/{config_id}/preview": {
+    "get": {
+      "x-mojo-to": "Com::ByWaterSolutions::UMSGentleNudge::ConfigController#preview",
+      "x-koha-authorization": { "permissions": { "plugins": "configure", "borrowers": "list_borrowers" } }, "operationId": "previewUMSConfig",
+      "tags": ["configs"],
+      "produces": [
+        "application/json"
+      ],
+      "parameters": [{
+          "name": "config_id",
+          "in": "path",
+          "description": "Config id to preview",
+          "required": true,
+          "type": "integer"
+        }
+      ],
+      "responses": {
+        "200": {
+          "description": "The patrons the config's reports would include if they ran now"
+        },
+        "401": {
+          "description": "Authentication required"
+        },
+        "403": {
+          "description": "Access forbidden"
+        },
+        "404": {
+          "description": "Config not found"
+        },
+        "500": {
+          "description": "Internal server error"
+        }
+      }
+    }
   }
 }
