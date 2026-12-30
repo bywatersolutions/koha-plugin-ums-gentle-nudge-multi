@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - [#61] Exemption flag tooltip is incorrect
 - [#62] Cannot skip providing an exemption
 
+### Removed
+- Unused `POST /config/{config_id}/enable` API route, which always failed with a 500 because it had no controller method
+
 ## [1.1.4] - 2026-12-09
 
 ### Fixed
