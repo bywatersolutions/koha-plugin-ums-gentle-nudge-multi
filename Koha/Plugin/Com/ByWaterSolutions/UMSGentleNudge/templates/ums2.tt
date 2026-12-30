@@ -325,12 +325,13 @@ If using another category, the authorized values should be 0 and 1, but the desc
                               </div><!-- /col-md-6 -->
                             <div class="col-md-6">
                                 <div class="form-group mb-3">
-                                    <label for="exemption_flag">Exemption flag <i id="info_added" data-bs-toggle="tooltip" title=" Specify the how the patron is flagged as being in collections.
+                                    <label for="exemption_flag">Exemption flag <i id="info_added" data-bs-toggle="tooltip" title=" Specify the how the patron is flagged as being exempt from collections.
  
  If using a patron attribute, it is recommended that the attribute be mapped to the YES_NO authorised value category.
 
  If using another category, the authorized values should be 0 and 1, but the descriptions can be set to your preference." data-bs-placement="right" class="fa fa-info-circle"></i></label>
                                     <select name="exemption_flag" id="exemption_flag" class="form-control">
+					<option value="none">No exemption</option>
                                         <option value="sort1">sort1</option>
                                         <option value="sort2">sort2</option>
                                         [% FOREACH a IN ExtendedAttributeTypes.all %]
