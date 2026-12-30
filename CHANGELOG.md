@@ -5,6 +5,8 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
 ## [1.2.0] - 2026-12-30
 ### Added
 - [#63] [#33] A Preview button on each configuration shows who would be sent to collections, and who already in collections would be cleared, if it ran today, without changing patrons or sending anything. The lists can be exported. Works before the plugin or configuration is enabled, and needs permission to view patrons (list_borrowers) This preview also allows to export the results, which could be used to mark existing patrons in collections during an add-on migration to an existing server.
