@@ -20,7 +20,7 @@
 use Modern::Perl;
 
 use Test::NoWarnings;
-use Test::More tests => 17;
+use Test::More tests => 18;
 use Test::Exception;
 use Test::MockModule;
 use Test::MockObject;
@@ -1035,6 +1035,146 @@ subtest '_should_clear_patron() tests' => sub {
         $plugin->_should_clear_patron( { clear_below => 0, clear_threshold => 5 }, '0.00' ), 0,
         'clear_below off: never cleared'
     );
+};
+
+subtest 'preview_reports() tests' => sub {
+
+    plan tests => 13;
+
+    $schema->storage->txn_begin;
+
+    my $archive_dir = tempdir( CLEANUP => 1 );
+    local $Koha::Plugin::Com::ByWaterSolutions::UMSGentleNudge::archive_dir = $archive_dir;
+
+    my $delivered   = 0;
+    my $plugin_mock = Test::MockModule->new($class);
+    $plugin_mock->mock( _upload_report     => sub { $delivered++ } );
+    $plugin_mock->mock( _send_report_email => sub { $delivered++ } );
+
+    # The plugin is not enabled. Pass other keys through: Koha installs or
+    # upgrades the plugin, ending the transaction, if its version is missing
+    my $original_retrieve_data = $class->can('retrieve_data');
+    $plugin_mock->mock(
+        retrieve_data => sub {
+            my ( $self, $key ) = @_;
+            return 0        if $key eq 'global_enabled';
+            return 'patron' if $key eq 'global_fine_branch';
+            return $original_retrieve_data->(@_);
+        }
+    );
+
+    my $plugin  = $class->new;
+    my $library = $builder->build_object( { class => 'Koha::Libraries' } );
+    my $config  = $builder->build_object(
+        {
+            class => 'UMS::GentleNudge::Configs',
+            value => {
+                config_type        => 'library',
+                branch             => $library->branchcode,
+                config_group       => undef,
+                enabled            => 0,
+                threshold          => 10,
+                processing_fee     => 10,
+                collections_flag   => 'sort1',
+                exemptions_flag    => undef,
+                fees_newer         => 90,
+                fees_older         => 60,
+                ignore_before      => undef,
+                restriction        => 1,
+                remove_restriction => 1,
+                remove_minors      => 0,
+                clear_below        => 1,
+                clear_threshold    => 5,
+                unique_email       => 'ums@example.org',
+                additional_email   => undef,
+                config_debit_type  => 'MANUAL',
+                require_lost       => 0,
+                sftp_server        => undef,
+                smtp_server        => undef,
+            }
+        }
+    );
+
+    my $build_patron = sub {
+        my ( $surname, $sort1, $balance ) = @_;
+        my $patron = $builder->build_object(
+            {
+                class => 'Koha::Patrons',
+                value => { branchcode => $library->branchcode, surname => $surname, sort1 => $sort1, sort2 => undef }
+            }
+        );
+        $builder->build_object(
+            {
+                class => 'Koha::Account::Lines',
+                value => {
+                    borrowernumber    => $patron->borrowernumber,
+                    branchcode        => $library->branchcode,
+                    itemnumber        => undef,
+                    debit_type_code   => 'OVERDUE',
+                    credit_type_code  => undef,
+                    amount            => 2000,
+                    amountoutstanding => $balance,
+                    date              => dt_from_string()->subtract( days => 70 )->ymd,
+                }
+            }
+        );
+        return $patron;
+    };
+
+    my $new_1 = $build_patron->( 'A', undef, 1500 );
+    my $new_2 = $build_patron->( 'B', undef, 20 );
+    $build_patron->( 'C', undef, 5 );    # Below the threshold
+    my $paid  = $build_patron->( 'D', '1', 3 );
+    my $owing = $build_patron->( 'E', '1', 50 );
+
+    my $preview     = $plugin->preview_reports($config);
+    my $submissions = $preview->{submissions};
+
+    is_deeply(
+        [ map { $_->{patron_id} } @{ $submissions->{patrons} } ],
+        [ $new_1->borrowernumber, $new_2->borrowernumber ],
+        'Lists the patrons who would be sent to collections'
+    );
+    is( $submissions->{patrons}->[0]->{total_plus_fee}, '1510.00', 'Amounts have no thousands separators' );
+    is( $submissions->{total_fees},                     '20.00',   'Processing fees are totalled' );
+    is_deeply(
+        [ map { [ $_->{patron_id}, $_->{will_be_cleared} ? 1 : 0 ] } @{ $preview->{updates}->{patrons} } ],
+        [ [ $paid->borrowernumber, 1 ], [ $owing->borrowernumber, 0 ] ],
+        'Lists the patrons in collections and whether they would be cleared'
+    );
+    ok( !$preview->{plugin_enabled}, 'Works, and says so, when the plugin is not enabled' );
+    ok( !$preview->{config_enabled}, 'Works, and says so, when the configuration is not enabled' );
+    ok( $preview->{has_destination}, 'Says whether the report could reach UMS' );
+
+    $_->discard_changes for $new_1, $paid;
+    is( $new_1->sort1, undef, 'Patron who would be sent is not flagged' );
+    is( $paid->sort1,  '1',   'Patron who would be cleared is still flagged' );
+    is(
+        Koha::Account::Lines->search( { borrowernumber => $new_1->borrowernumber } )->count +
+            Koha::Patron::Restrictions->search( { borrowernumber => $new_1->borrowernumber } )->count,
+        1, 'No processing fee or restriction is added'
+    );
+    is( $delivered,                                   0, 'Nothing is sent' );
+    is( scalar( my @files = glob("$archive_dir/*") ), 0, 'No report file is written' );
+
+    # A real run sends the patrons that were previewed
+    $plugin->run_submissions_report(
+        $plugin->build_params( $config, { global_enabled => 1, global_fine_branch => 'patron' } ) );
+    is_deeply(
+        [
+            Koha::Patrons->search(
+                {
+                    branchcode     => $library->branchcode, sort1 => '1',
+                    borrowernumber => { -not_in => [ $paid->borrowernumber, $owing->borrowernumber ] }
+                },
+                { order_by => 'surname' }
+            )->get_column('borrowernumber')
+        ],
+        [ map { $_->{patron_id} } @{ $submissions->{patrons} } ],
+        'A real run sends the same patrons'
+    );
+
+    $schema->storage->txn_rollback;
 };
 
 subtest '_sort_column() tests' => sub {

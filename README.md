@@ -176,6 +176,10 @@ This secion will only show if you have SMTP servers configured other than the de
 
 Select the SMTP server to send emails from.
 
+## Previewing a configuration
+
+The Preview button next to each configuration shows what would happen if it ran today with its saved settings: which patrons would be sent to collections, and which patrons already in collections would be cleared. Nothing is changed or sent, so it can be used to check settings before enabling the plugin or a configuration. The lists can be exported from the table's Export menu. Viewing a preview requires permission to view patrons (list_borrowers) as well as to configure plugins.
+
 ## FAQ
 
 ### What if I set a library configuration for a library and a group that library belongs to?

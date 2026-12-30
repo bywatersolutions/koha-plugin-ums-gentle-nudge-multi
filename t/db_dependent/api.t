@@ -19,7 +19,7 @@
 
 use Modern::Perl;
 
-use Test::More tests => 6;
+use Test::More tests => 7;
 use Test::Mojo;
 use t::lib::TestBuilder;
 use t::lib::Mocks;
@@ -156,6 +156,59 @@ subtest 'No exemption flag tests' => sub {
     $config->discard_changes;
     is( $config->exemptions_flag, undef,   'Exemption flag removed from an existing configuration' );
     is( $config->threshold + 0,   25,      'Other settings are saved' );
+
+    $schema->storage->txn_rollback;
+};
+
+subtest 'preview() tests' => sub {
+
+    plan tests => 13;
+
+    $schema->storage->txn_begin;
+
+    my $build_user = sub {
+        my ( $flags, @permissions ) = @_;
+        my $patron = $builder->build_object( { class => 'Koha::Patrons', value => { flags => $flags } } );
+        $patron->set_password( { password => $password, skip_validation => 1 } );
+        $builder->build(
+            {
+                source => 'UserPermission',
+                value  => { borrowernumber => $patron->borrowernumber, module_bit => $_->[0], code => $_->[1] }
+            }
+        ) for @permissions;
+        return "//" . $patron->userid . ":$password\@$base";
+    };
+
+    # Staff access, plus plugins and/or borrowers permissions
+    my $configure = [ 19, 'configure' ];
+    my $view      = [ 4,  'list_borrowers' ];
+    my $both      = $build_user->( 4, $configure, $view );
+
+    $plugin->store_data( { global_fine_branch => 'patron' } );
+    my $config = $builder->build_object(
+        {
+            class => 'UMS::GentleNudge::Configs',
+            value => {
+                config_type      => 'library', enabled         => 0,     config_group  => undef,
+                collections_flag => 'sort1',   exemptions_flag => undef, ignore_before => undef,
+                sftp_server      => undef,     smtp_server     => undef, unique_email  => undef,
+                branch           => $builder->build_object( { class => 'Koha::Libraries' } )->branchcode,
+            }
+        }
+    );
+    my $path = "/config/" . $config->config_id . "/preview";
+
+    $t->get_ok("$base$path")->status_is(401);
+    $t->get_ok( $build_user->( 4, $configure ) . $path )->status_is( 403, 'Needs permission to view patrons' );
+    $t->get_ok( $build_user->( 4, $view ) . $path )->status_is( 403, 'Needs permission to configure plugins' );
+    $t->get_ok( $both . $path )
+        ->status_is(200)
+        ->json_is( '/config_id'           => $config->config_id )
+        ->json_is( '/submissions/patrons' => [] )
+        ->json_is( '/has_destination'     => Mojo::JSON->false );
+
+    $config->delete;
+    $t->get_ok( $both . $path )->status_is(404);
 
     $schema->storage->txn_rollback;
 };

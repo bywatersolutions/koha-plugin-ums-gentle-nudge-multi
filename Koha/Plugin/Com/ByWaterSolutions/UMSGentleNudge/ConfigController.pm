@@ -67,6 +67,29 @@ sub get {
     };
 }
 
+=head3 preview
+
+Preview what a config's reports would do if they ran now, without changing
+anything
+
+=cut
+
+sub preview {
+    my $c = shift->openapi->valid_input or return;
+
+    my $config = $plugin->configs->find( $c->param('config_id') );
+    return $c->render_resource_not_found("Config") unless $config;
+
+    return try {
+        return $c->render(
+            status  => 200,
+            openapi => $plugin->preview_reports($config),
+        );
+    } catch {
+        $c->unhandled_exception($_);
+    };
+}
+
 =head3 add
 
 Create a new config

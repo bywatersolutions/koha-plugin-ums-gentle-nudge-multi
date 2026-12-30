@@ -631,6 +631,90 @@ sub _should_clear_patron {
     return $due <= ( $params->{clear_threshold} || 0 ) ? 1 : 0;
 }
 
+=head3 preview_reports
+
+    my $preview = $self->preview_reports($config);
+
+Returns what the reports would do if they ran now with the configuration's
+saved settings: the patrons who would be sent to collections, and the patrons
+already in collections with whether they would be cleared. Uses the same
+queries as the reports, but only reads: patrons are not changed, and nothing is
+written, emailed or uploaded. Works whether or not the plugin and the
+configuration are enabled, so settings can be checked before turning them on.
+
+=cut
+
+sub preview_reports {
+    my ( $self, $config ) = @_;
+
+    my $global_enabled     = $self->retrieve_data('global_enabled');
+    my $global_fine_branch = $self->retrieve_data('global_fine_branch');
+
+    # build_params returns nothing when the plugin is disabled
+    my $params = $self->build_params(
+        $config,
+        { global_enabled => 1, global_fine_branch => $global_fine_branch }
+    );
+
+    my $dbh = C4::Context->dbh;
+    local $dbh->{RaiseError} = 1;    # die if a query has problems
+
+    my $amount = sub {
+        my ($value) = @_;
+        $value //= '0.00';
+        $value =~ s/,//g;
+        return $value;
+    };
+    my $boolean = sub { return $_[0] ? JSON::true : JSON::false };
+
+    my ( $sql, $binds ) = $self->_submissions_query($params);
+    my @submissions = map {
+        {
+            patron_id       => $_->{borrowernumber} + 0,
+            cardnumber      => $_->{cardnumber},
+            surname         => $_->{surname},
+            firstname       => $_->{firstname},
+            library_id      => $_->{branchcode},
+            amount_in_range => $amount->( $_->{Amt_In_Range} ),
+            total_due       => $amount->( $_->{Total_Due} ),
+            total_plus_fee  => $amount->( $_->{Total_Plus_Fee} ),
+        }
+    } @{ $dbh->selectall_arrayref( $sql, { Slice => {} }, @$binds ) };
+
+    ( $sql, $binds ) = $self->_update_query($params);
+    my @updates = map {
+        {
+            patron_id       => $_->{borrowernumber} + 0,
+            cardnumber      => $_->{cardnumber},
+            surname         => $_->{surname},
+            firstname       => $_->{firstname},
+            total_due       => $amount->( $_->{Due} ),
+            will_be_cleared => $boolean->( $self->_should_clear_patron( $params, $_->{Due} ) ),
+        }
+    } @{ $dbh->selectall_arrayref( $sql, { Slice => {} }, @$binds ) };
+
+    my $processing_fee = $params->{processing_fee} > 0 ? $params->{processing_fee} : 0;
+
+    return {
+        config_id       => $config->config_id + 0,
+        config_name     => $config->config_name,
+        date            => $params->{date},
+        plugin_enabled  => $boolean->($global_enabled),
+        config_enabled  => $boolean->( $config->enabled ),
+        has_destination => $boolean->( $params->{sftp_server_id} || $params->{unique_email} ),
+        submissions     => {
+            processing_fee  => sprintf( '%.2f', $processing_fee ),
+            total_fees      => sprintf( '%.2f', $processing_fee * @submissions ),
+            add_restriction => $boolean->( $params->{restriction} ),
+            patrons         => \@submissions,
+        },
+        updates => {
+            remove_restriction => $boolean->( $params->{remove_restriction} ),
+            patrons            => \@updates,
+        },
+    };
+}
+
 =head3 run_submissions_report
 
 Finds patrons who meet the configuration's collections criteria and are not
